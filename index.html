@@ -34,7 +34,7 @@ body{background:#0a0a0c;color:#fff;font-family:'Inter',sans-serif}
 <div class="card">
 <h2 class="text-sm font-bold text-white uppercase tracking-wider mb-4">Upload any file</h2>
 <form method="POST" action="/upload" enctype="multipart/form-data" class="flex space-x-2">
-<input type="file" name="file" class="input-field">
+<input type="file" name="file" class="input-field" required>
 <button type="submit" class="btn-green whitespace-nowrap">Upload</button>
 </form>
 </div>
@@ -55,11 +55,11 @@ body{background:#0a0a0c;color:#fff;font-family:'Inter',sans-serif}
 {% if not file.executable %}
 <span class="badge badge-stop">not runnable</span>
 {% elif file.running %}
-<a href="/stop/{{ file.id }}" class="btn-red text-xs">Stop</a>
+<form method="POST" action="/stop/{{ file.id }}"><button class="btn-red text-xs">Stop</button></form>
 {% else %}
-<a href="/run/{{ file.id }}" class="btn-green text-xs">Run</a>
+<form method="POST" action="/run/{{ file.id }}"><button class="btn-green text-xs">Run</button></form>
 {% endif %}
-<a href="/delete/{{ file.id }}" class="btn-red text-xs" onclick="return confirm('Delete file?')">Delete</a>
+<form method="POST" action="/delete/{{ file.id }}" onsubmit="return confirm('Delete file?')"><button class="btn-red text-xs">Delete</button></form>
 </div>
 </div>
 {% else %}
@@ -142,6 +142,13 @@ document.getElementById('stdin-input').addEventListener('keydown', function(e) {
 
 function escapeHtml(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+const wanted = new URLSearchParams(location.search).get('log');
+const selector = document.getElementById('log-selector');
+if (wanted && [...selector.options].some(o => o.value === wanted)) {
+    selector.value = wanted;
+    loadLogs();
 }
 </script>
 </body>

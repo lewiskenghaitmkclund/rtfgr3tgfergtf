@@ -1,0 +1,5 @@
+.git
+uploads
+workers
+__pycache__
+.env
