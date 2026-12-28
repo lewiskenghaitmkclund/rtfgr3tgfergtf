@@ -1,13 +1,19 @@
 # language: Python, file: app.py, runtime: Python 3.10+, target: Railway
-import os, sys, re, ast, json, time, uuid, signal, shutil, threading
+import os, sys, re, ast, hmac, json, time, uuid, signal, shutil, threading
 import subprocess, importlib.util
 from dataclasses import dataclass
-from flask import Flask, request, jsonify, render_template_string, redirect, url_for
+from urllib.parse import urlsplit
+from flask import Flask, Response, request, jsonify, render_template_string, redirect, url_for
 import requests
 
 app = Flask(__name__)
-UPLOAD_FOLDER = 'uploads'
-WORKER_DIR = 'workers'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# DATA_DIR points at a persistent volume in production.
+DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR", BASE_DIR))
+UPLOAD_FOLDER = os.path.join(DATA_DIR, 'uploads')
+WORKER_DIR = os.path.join(DATA_DIR, 'workers')
+META_FILE = '.meta.json'
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(WORKER_DIR, exist_ok=True)
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
@@ -25,24 +31,7 @@ def log_to_file(file_id, msg):
         LOGS[file_id].pop(0)
 
 # ---------- dependency installer ----------
-STDLIB = set(sys.builtin_module_names) | {
-    "os","sys","time","json","random","re","math","subprocess","threading",
-    "asyncio","uuid","datetime","hashlib","base64","inspect","shutil","socket",
-    "traceback","logging","typing","collections","itertools","functools","io",
-    "pathlib","urllib","ssl","queue","enum","contextlib","signal","platform",
-    "struct","weakref","copy","heapq","bisect","decimal","fractions","statistics",
-    "argparse","getpass","textwrap","difflib","unicodedata","string","csv",
-    "sqlite3","zipfile","tarfile","gzip","pickle","shelve","http","email","html",
-    "xml","abc","dataclasses","unittest","concurrent","multiprocessing","glob",
-    "fnmatch","tempfile","zipimport","pkgutil","compileall","code","codeop","ast",
-    "dis","symtable","keyword","token","tokenize","linecache","py_compile","pyclbr",
-    "runpy","trace","tracemalloc","gc","types","array","numbers","cmath","operator",
-    "secrets","hmac","codecs","stringprep","fcntl","pwd","grp","syslog","crypt",
-    "termios","tty","pty","resource","select","selectors","socketserver","mmap",
-    "ctypes","ftplib","poplib","imaplib","smtplib","wsgiref","xmlrpc","ipaddress",
-    "mimetypes","binascii","quopri","uu","webbrowser","cgi","cgitb","warnings",
-    "contextvars","zoneinfo","graphlib","tomllib",
-}
+STDLIB = set(sys.builtin_module_names) | set(sys.stdlib_module_names)
 
 PIP_ALIASES = {
     "PIL":"Pillow","cv2":"opencv-python","sklearn":"scikit-learn","yaml":"PyYAML",
@@ -58,7 +47,7 @@ PIP_ALIASES = {
     "faker":"Faker","pillow":"Pillow",
 }
 
-SELFBOT_IMPORTS = {"discord", "selfcord", "nextcord", "pycord"}
+SELFBOT_IMPORTS = {"discord"}
 SELFBOT_FORCE = ["curl_cffi", "discord.py-self"]
 _install_lock = threading.Lock()
 
@@ -100,26 +89,18 @@ def install_python_deps(file_id, path):
     except Exception as e:
         log(f"❌ read fail: {e}"); return
     wanted = {m for m in _parse_python_imports(src) if m not in STDLIB}
-    cache_path = os.path.join(os.path.dirname(path), ".deps.json")
-    cache = {}
-    if os.path.exists(cache_path):
-        try: cache = json.load(open(cache_path))
-        except Exception: cache = {}
+    folder = os.path.dirname(path)
 
     missing = []
     if wanted & SELFBOT_IMPORTS:
-        for pkg in SELFBOT_FORCE:
-            cache.pop(pkg, None)
-            missing.append(pkg)
+        missing.extend(SELFBOT_FORCE)
         log("🔧 selfbot stack: forcing latest curl_cffi + discord.py-self")
 
+    importlib.invalidate_caches()
     for m in wanted:
         if m in SELFBOT_IMPORTS: continue
-        if _installed(m): continue
-        pkg = _pip_name(m)
-        if cache.get(pkg) == "ok":
-            log(f"↺ {pkg} cached"); continue
-        missing.append(pkg)
+        if _installed(m) or os.path.exists(os.path.join(folder, m + ".py")): continue
+        missing.append(_pip_name(m))
 
     if not missing:
         log("✅ deps ready"); return
@@ -136,15 +117,13 @@ def install_python_deps(file_id, path):
                     capture_output=True, text=True, timeout=300,
                 )
             except subprocess.TimeoutExpired:
-                log(f"❌ {pkg} timed out"); cache[pkg] = "timeout"; continue
+                log(f"❌ {pkg} timed out"); continue
             except Exception as e:
-                log(f"❌ {pkg} error: {e}"); cache[pkg] = "error"; continue
+                log(f"❌ {pkg} error: {e}"); continue
             if r.returncode == 0:
-                log(f"✅ {pkg} ({time.time()-t0:.1f}s)"); cache[pkg] = "ok"
+                log(f"✅ {pkg} ({time.time()-t0:.1f}s)")
             else:
-                log(f"❌ {pkg}: {r.stderr.strip()[:200]}"); cache[pkg] = "fail"
-    try: json.dump(cache, open(cache_path, "w"))
-    except Exception: pass
+                log(f"❌ {pkg}: {r.stderr.strip()[-300:]}")
 
 def _run_cmd(cmd, cwd, file_id, timeout=600):
     log = lambda m: log_to_file(file_id, m)
@@ -195,6 +174,7 @@ LAUNCH = {
     ".pl":  ["perl"],
     ".lua": ["lua"],
     ".jar": ["java", "-jar"],
+    ".go":  ["go", "run"],
 }
 ALLOWED_SHEBANG = {"python", "python3", "bash", "sh", "node", "ruby", "php", "perl", "lua"}
 EXT_RE = re.compile(r"^[A-Za-z0-9._-]{1,16}$")
@@ -271,7 +251,6 @@ class DiscordLiveness:
 
 # ---------- worker manager ----------
 CLOSE_RE = re.compile(r"close code (\d+)")
-AUTH_FAIL_RE = re.compile(r"4004|4003|Authentication failed", re.IGNORECASE)
 
 @dataclass
 class Worker:
@@ -280,7 +259,6 @@ class Worker:
     started_at: float
     restarts: int = 0
     state: str = "running"
-    log_path: str = ""
     last_beat: float = 0.0
     liveness: object = None
 
@@ -290,51 +268,62 @@ class WorkerManager:
         self.max_restarts = max_restarts
         self.beat_timeout = beat_timeout
         self.workers = {}
-        self.lock = threading.Lock()
+        self.installing = {}
+        self.lock = threading.RLock()
         self._stop = threading.Event()
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _shim(self):
-        return os.path.join(os.path.dirname(__file__), "runner.py")
+        return os.path.join(BASE_DIR, "runner.py")
 
     def _spawn(self, file_id, meta, restarts=0):
         cmd = meta.get("command")
         if not cmd: return None
-        beat = os.path.join(WORKER_DIR, f"{file_id}.beat")
-        log = os.path.join(WORKER_DIR, f"{file_id}.log")
-        for p in (beat, log):
-            try: os.remove(p)
-            except FileNotFoundError: pass
         env = os.environ.copy()
+        env.pop("ADMIN_PASSWORD", None)
         env["PYTHONUNBUFFERED"] = "1"
         proc = subprocess.Popen(
-            [sys.executable, "-u", self._shim(),
-             "--file", meta["path"], "--cwd", meta["folder"],
-             "--beat", beat, "--log", log, "--"] + cmd,
+            [sys.executable, "-u", self._shim(), "--cwd", meta["folder"], "--"] + cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, errors="replace",
             bufsize=1, env=env, start_new_session=True,
         )
         w = Worker(file_id=file_id, proc=proc, started_at=time.time(),
-                   restarts=restarts, log_path=log, last_beat=time.time())
+                   restarts=restarts, last_beat=time.time())
         self.workers[file_id] = w
         threading.Thread(target=self._pump, args=(w,), daemon=True).start()
         return w
 
     def start(self, file_id, meta):
         with self.lock:
-            if file_id in self.workers and self.workers[file_id].state == "running":
+            w = self.workers.get(file_id)
+            if file_id in self.installing or (w and w.state == "running" and w.proc.poll() is None):
                 return False, "already running"
-            dispatch_deps(file_id, meta)
-            w = self._spawn(file_id, meta)
-            if not w:
+            if not meta.get("command"):
                 return False, "not executable"
-            token = meta.get("discord_token")
+            self.workers.pop(file_id, None)
+            token = self.installing[file_id] = object()
+        threading.Thread(target=self._launch, args=(file_id, meta, token), daemon=True).start()
+        return True, "starting"
+
+    def _launch(self, file_id, meta, token):
+        # Dependency installs can take minutes, so they run off the request and the lock.
+        dispatch_deps(file_id, meta)
+        with self.lock:
+            if self.installing.get(file_id) is not token:
+                return  # stopped or deleted while installing
+            del self.installing[file_id]
+            try:
+                w = self._spawn(file_id, meta)
+            except OSError as e:
+                log_to_file(file_id, f"❌ start failed: {e}")
+                return
+            log_to_file(file_id, f"started pid {w.proc.pid}")
+            discord_token = meta.get("discord_token")
             ident = meta.get("discord_identity")
-            if token and ident:
-                w.liveness = DiscordLiveness(file_id, token, ident, self)
+            if discord_token and ident:
+                w.liveness = DiscordLiveness(file_id, discord_token, ident, self)
                 log_to_file(file_id, "🔍 Discord REST liveness probe started (60s/3-strike)")
-            return True, f"started pid {w.proc.pid}"
 
     def _pump(self, w):
         for line in w.proc.stdout:
@@ -352,11 +341,6 @@ class WorkerManager:
                 self._scan_line(w, line)
 
     def _scan_line(self, w, line):
-        if AUTH_FAIL_RE.search(line):
-            log_to_file(w.file_id, "❌ auth fail — marking failed, no restart")
-            w.state = "failed"
-            self.stop(w.file_id, force=True)
-            return
         m = CLOSE_RE.search(line)
         if m:
             code = int(m.group(1))
@@ -369,8 +353,9 @@ class WorkerManager:
 
     def stop(self, file_id, force=False):
         with self.lock:
+            cancelled = self.installing.pop(file_id, None) is not None
             w = self.workers.get(file_id)
-            if not w: return False
+            if not w: return cancelled
             if w.liveness:
                 w.liveness.stop()
             if w.proc.poll() is None:
@@ -410,12 +395,12 @@ class WorkerManager:
     def _restart_locked(self, fid, w):
         meta = FILES.get(fid)
         if not meta: return
-        try: self.stop(fid, force=True)
-        except Exception: pass
-        self.workers.pop(fid, None)
+        if w.liveness:
+            w.liveness.stop()
         self._spawn(fid, meta, restarts=w.restarts)
 
     def status(self, file_id):
+        if file_id in self.installing: return {"state": "running", "installing": True}
         w = self.workers.get(file_id)
         if not w: return {"state": "absent"}
         return {"state": w.state, "pid": w.proc.pid, "restarts": w.restarts,
@@ -425,47 +410,58 @@ class WorkerManager:
 WMAN = WorkerManager(UPLOAD_FOLDER)
 
 # ---------- rehydrate on boot (Railway redeploy survival) ----------
-def rehydrate_files(retries=5):
-    for _ in range(retries):
+def register(file_id, name):
+    folder = os.path.join(UPLOAD_FOLDER, file_id)
+    path = os.path.join(folder, name)
+    cmd = build_command(path, name)
+    FILES[file_id] = {
+        "original_name": name,
+        "size": os.path.getsize(path),
+        "path": path,
+        "folder": folder,
+        "executable": cmd is not None,
+        "command": cmd,
+    }
+    LOGS.setdefault(file_id, [])
+
+def rehydrate_files():
+    for file_id in os.listdir(UPLOAD_FOLDER):
         try:
-            if os.path.isdir(UPLOAD_FOLDER) and os.listdir(UPLOAD_FOLDER):
-                break
-        except Exception:
-            pass
-        time.sleep(1)
-    if not os.path.isdir(UPLOAD_FOLDER):
-        return
-    for entry in os.listdir(UPLOAD_FOLDER):
-        folder = os.path.join(UPLOAD_FOLDER, entry)
-        if not os.path.isdir(folder): continue
-        file_id = entry
-        files_in = [f for f in os.listdir(folder)
-                    if os.path.isfile(os.path.join(folder, f))
-                    and not f.startswith(".")]
-        if not files_in: continue
-        name = files_in[0]
-        path = os.path.join(folder, name)
-        cmd = build_command(path, name)
-        FILES[file_id] = {
-            "original_name": name,
-            "size": os.path.getsize(path),
-            "path": path,
-            "folder": folder,
-            "executable": cmd is not None,
-            "command": cmd,
-        }
-        if file_id not in LOGS:
-            LOGS[file_id] = []
+            with open(os.path.join(UPLOAD_FOLDER, file_id, META_FILE)) as f:
+                register(file_id, json.load(f)["name"])
+        except (OSError, ValueError, KeyError):
+            continue
 
 rehydrate_files()
 
 # ---------- routes ----------
 def load_html():
     try:
-        with open("index.html", "r", encoding="utf-8") as f:
+        with open(os.path.join(BASE_DIR, "index.html"), "r", encoding="utf-8") as f:
             return f.read()
     except Exception:
         return "<h1>index.html missing</h1>"
+
+# ---------- auth ----------
+@app.before_request
+def require_password():
+    if request.path == "/health":
+        return None
+    if not ADMIN_PASSWORD:
+        return "Set the ADMIN_PASSWORD variable to use this app.", 503
+    auth = request.authorization
+    given = (auth.password or "") if auth and auth.type == "basic" else ""
+    if not hmac.compare_digest(given.encode(), ADMIN_PASSWORD.encode()):
+        return Response("Password required", 401, {"WWW-Authenticate": 'Basic realm="Script host"'})
+    # Browsers resend the password automatically, so refuse cross-site writes.
+    origin = request.headers.get("Origin")
+    if request.method == "POST" and origin and urlsplit(origin).netloc != request.host:
+        return "Cross-site request refused", 403
+    return None
+
+@app.route('/health')
+def health():
+    return "ok"
 
 @app.route('/')
 def index():
@@ -491,35 +487,27 @@ def upload_file():
     file_id = str(uuid.uuid4())
     folder = os.path.join(app.config['UPLOAD_FOLDER'], file_id)
     os.makedirs(folder, exist_ok=True)
-    safe_name = os.path.basename(file.filename) or "upload"
-    save_path = os.path.join(folder, safe_name)
-    file.save(save_path)
-    cmd = build_command(save_path, safe_name)
-    FILES[file_id] = {
-        "original_name": safe_name,
-        "size": os.path.getsize(save_path),
-        "path": save_path,
-        "folder": folder,
-        "executable": cmd is not None,
-        "command": cmd,
-    }
-    LOGS[file_id] = []
-    return redirect(url_for('index'))
+    safe_name = os.path.basename(file.filename.replace("\\", "/")).lstrip(".") or "upload"
+    file.save(os.path.join(folder, safe_name))
+    with open(os.path.join(folder, META_FILE), "w") as f:
+        json.dump({"name": safe_name}, f)
+    register(file_id, safe_name)
+    return redirect(url_for('index', log=file_id))
 
-@app.route('/run/<file_id>')
+@app.route('/run/<file_id>', methods=['POST'])
 def run_file(file_id):
     if file_id not in FILES: return "Not found", 404
     ok, msg = WMAN.start(file_id, FILES[file_id])
     log_to_file(file_id, msg)
-    return redirect(url_for('index'))
+    return redirect(url_for('index', log=file_id))
 
-@app.route('/stop/<file_id>')
+@app.route('/stop/<file_id>', methods=['POST'])
 def stop_file(file_id):
     WMAN.stop(file_id, force=True)
     log_to_file(file_id, "⛔ stopped")
-    return redirect(url_for('index'))
+    return redirect(url_for('index', log=file_id))
 
-@app.route('/delete/<file_id>')
+@app.route('/delete/<file_id>', methods=['POST'])
 def delete_file(file_id):
     WMAN.stop(file_id, force=True)
     meta = FILES.pop(file_id, None)
